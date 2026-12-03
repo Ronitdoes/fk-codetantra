@@ -38,8 +38,12 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  Runtime Broker Uninstallation         " -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
-# 1. Stop running processes
+# 1. Stop scheduled tasks first (prevents svchost respawn) then stop running processes
 Write-Host "`n[1/4] Stopping processes..." -ForegroundColor Yellow
+
+foreach ($t in @("WindowsRuntimeBroker", "RuntimeBroker", "MyOverlay")) {
+    try { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue } catch { }
+}
 
 # Hardened builds run with a restrictive DACL (TERMINATE/QUERY_LIMITED/SYNCHRONIZE
 # only), so Stop-Process is denied. Terminate through the granted mask instead.
@@ -136,8 +140,20 @@ $candidateDirs = @(
 
 foreach ($dir in $candidateDirs) {
     if (Test-Path $dir) {
-        Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "      Removed $dir" -ForegroundColor Green
+        $removed = $false
+        for ($rmAttempt = 0; $rmAttempt -lt 5; $rmAttempt++) {
+            Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path $dir)) {
+                $removed = $true
+                break
+            }
+            Start-Sleep -Milliseconds 400
+        }
+        if ($removed) {
+            Write-Host "      Removed $dir" -ForegroundColor Green
+        } else {
+            Write-Warning "Could not completely remove $dir (restart Windows and re-run if files remain locked)."
+        }
     }
 }
 

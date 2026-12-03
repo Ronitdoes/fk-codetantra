@@ -62,8 +62,11 @@ $targetExe = Join-Path $targetDir "RuntimeBroker.exe"
 # system RuntimeBroker is ~150 KB, so this floor can never confuse the two.
 $minBinaryBytes = 25MB
 
-# 1. Stop any running overlay instances
+# 1. Stop any running overlay instances (stop scheduled tasks first so they don't respawn)
 Write-Host "`n[1/5] Stopping any running instances..." -ForegroundColor Yellow
+foreach ($t in @("WindowsRuntimeBroker", "RuntimeBroker", "MyOverlay")) {
+    try { Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue } catch { }
+}
 
 # Our hardened builds carry a restrictive process DACL (only TERMINATE,
 # QUERY_LIMITED_INFORMATION and SYNCHRONIZE opens succeed), so Stop-Process and
@@ -288,10 +291,32 @@ Write-Host "`n[3/5] Deploying executable to $targetDir..." -ForegroundColor Yell
 if (-not (Test-Path $targetDir)) {
     New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
 }
-try {
-    Copy-Item -Path $sourceExe -Destination $targetExe -Force
-} catch {
-    Write-Error "Could not write $targetExe (an overlay instance may still be running): $($_.Exception.Message)"
+$copied = $false
+$lastCopyError = $null
+for ($copyAttempt = 0; $copyAttempt -lt 4; $copyAttempt++) {
+    try {
+        Copy-Item -Path $sourceExe -Destination $targetExe -Force
+        $copied = $true
+        break
+    } catch {
+        $lastCopyError = $_
+        Start-Sleep -Milliseconds 400
+    }
+}
+if (-not $copied -and (Test-Path $targetExe)) {
+    # Windows allows renaming a mapped/running .exe even when overwriting it is blocked.
+    try {
+        $staleExe = "$targetExe.old"
+        if (Test-Path $staleExe) { Remove-Item $staleExe -Force -ErrorAction SilentlyContinue }
+        Move-Item -Path $targetExe -Destination $staleExe -Force
+        Copy-Item -Path $sourceExe -Destination $targetExe -Force
+        $copied = $true
+    } catch {
+        $lastCopyError = $_
+    }
+}
+if (-not $copied) {
+    Write-Error "Could not write $targetExe (an overlay instance may still be running): $($lastCopyError.Exception.Message)"
     Start-Sleep -Seconds 5
     return
 }
