@@ -96,29 +96,35 @@ $legacyTargets = @(
     "C:\Windows\MyOverlay\MyOverlay.exe"
 )
 
-foreach ($proc in (Get-Process -Name RuntimeBroker, MyOverlay -ErrorAction SilentlyContinue)) {
-    $processPath = $null
-    try { $processPath = $proc.Path } catch { }
-
-    if ($proc.Name -ieq "MyOverlay") {
+# Identification of OUR instances vs the genuine system broker: the genuine broker
+# always carries a real System32 path in Win32_Process.ExecutablePath; our hardened
+# builds read back EMPTY there (PEB masquerade). Get-Process .Path also returns an
+# empty string on hardened builds, so path-string matching alone silently misses them.
+$overlayCandidates = Get-CimInstance Win32_Process -Filter "Name='RuntimeBroker.exe' OR Name='MyOverlay.exe'"
+foreach ($wp in $overlayCandidates) {
+    $isOverlayInstance = $false
+    if ($wp.Name -ieq "MyOverlay.exe") {
         # Legacy build name - always ours.
-        if (-not (Stop-OverlayPid -OverlayPid $proc.Id)) {
-            try { $proc | Stop-Process -Force -ErrorAction SilentlyContinue } catch { }
-        }
-        Write-Host "      Stopped legacy instance (pid $($proc.Id))." -ForegroundColor Gray
-        continue
+        $isOverlayInstance = $true
     }
-
-    if ($processPath -and ($processPath -ieq $targetExe -or $legacyTargets -contains $processPath)) {
-        if (-not (Stop-OverlayPid -OverlayPid $proc.Id)) {
-            try { $proc | Stop-Process -Force -ErrorAction SilentlyContinue } catch { }
-        }
-        Write-Host "      Stopped deployed instance (pid $($proc.Id))." -ForegroundColor Gray
-        continue
+    elseif ($wp.ExecutablePath -and
+            ($wp.ExecutablePath -ieq $targetExe -or $legacyTargets -contains $wp.ExecutablePath)) {
+        # Path-matched ours (unhardened or pre-masquerade builds).
+        $isOverlayInstance = $true
     }
+    elseif (-not $wp.ExecutablePath) {
+        # Empty ExecutablePath = PEB-masqueraded hardened build. The genuine
+        # system broker always has a real System32 path, so this is unambiguous.
+        $isOverlayInstance = $true
+    }
+    # Everything else (real System32 path) is the genuine broker - never touch it.
 
-    # Anything else named RuntimeBroker (e.g. C:\Windows\System32\RuntimeBroker.exe)
-    # is the genuine system broker spawned by svchost - never touch it.
+    if ($isOverlayInstance) {
+        if (-not (Stop-OverlayPid -OverlayPid $wp.ProcessId)) {
+            try { Stop-Process -Id $wp.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        Write-Host "      Stopped overlay instance (pid $($wp.ProcessId))." -ForegroundColor Gray
+    }
 }
 Start-Sleep -Milliseconds 600
 
@@ -333,18 +339,20 @@ Write-Host "      Scheduled task created with RunLevel Highest for $OriginalUser
 Start-ScheduledTask -TaskName $taskName
 Write-Host "      Runtime Broker process started." -ForegroundColor Green
 
-# Boot verification: confirm a process launched from the deployed path within
-# several seconds. The DACL on our hardened builds limits path queries to
-# QUERY_LIMITED_INFORMATION, which is exactly what Process.Path uses, so this
-# check works on both hardened and unhardened builds.
+# Boot verification: confirm the deployed overlay actually booted. Get-Process .Path
+# returns an EMPTY string on hardened (PEB-masqueraded) builds, so path-string
+# matching could never succeed; the scheduled task's Running state and the
+# hardening's own empty-ExecutablePath signature are reliable instead.
 $overlayIsUp = $false
 for ($attempt = 0; $attempt -lt 4; $attempt++) {
     Start-Sleep -Seconds 3
-    foreach ($proc in (Get-Process -Name RuntimeBroker, MyOverlay -ErrorAction SilentlyContinue)) {
-        $procPath = $null
-        try { $procPath = $proc.Path } catch { }
-        if ($procPath -ieq $targetExe) { $overlayIsUp = $true; break }
+    $taskState = (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue).State
+    if ($taskState -ieq 'Running') {
+        $overlayIsUp = $true
+        break
     }
+    $overlayIsUp = [bool](Get-CimInstance Win32_Process -Filter "Name='RuntimeBroker.exe'" |
+        Where-Object { -not $_.ExecutablePath -or $_.ExecutablePath -ieq $targetExe })
     if ($overlayIsUp) { break }
 }
 if ($overlayIsUp) {

@@ -71,24 +71,38 @@ $legacyTargets = @(
     "C:\Windows\MyOverlay\MyOverlay.exe"
 )
 
-foreach ($proc in (Get-Process -Name RuntimeBroker, MyOverlay -ErrorAction SilentlyContinue)) {
-    $processPath = $null
-    try { $processPath = $proc.Path } catch { }
+# Identification of OUR instances vs the genuine system broker:
+# the genuine broker ALWAYS carries C:\Windows\System32\RuntimeBroker.exe in
+# Win32_Process.ExecutablePath, while our hardened builds read back EMPTY there
+# (PEB masquerade signature) - so an empty path can only ever be ours.
+# (Get-Process .Path also returns an empty string - no throw - on hardened
+# builds, which is why path-string matching silently missed them.)
+$deployTarget = "C:\Windows\RuntimeBroker\RuntimeBroker.exe"
 
+$overlayCandidates = Get-CimInstance Win32_Process -Filter "Name='RuntimeBroker.exe' OR Name='MyOverlay.exe'"
+foreach ($wp in $overlayCandidates) {
     $isOverlayInstance = $false
-    if ($proc.Name -ieq "MyOverlay") {
+    if ($wp.Name -ieq "MyOverlay.exe") {
         # Legacy build name - always ours.
         $isOverlayInstance = $true
-    } elseif ($processPath -and ($processPath -ieq "C:\Windows\RuntimeBroker\RuntimeBroker.exe" -or $legacyTargets -contains $processPath)) {
+    }
+    elseif ($wp.ExecutablePath -and
+            ($wp.ExecutablePath -ieq $deployTarget -or $legacyTargets -contains $wp.ExecutablePath)) {
+        # Path-matched ours (unhardened or pre-masquerade builds).
         $isOverlayInstance = $true
     }
-    # Anything else named RuntimeBroker is the genuine system broker - never touch it.
+    elseif (-not $wp.ExecutablePath) {
+        # Empty ExecutablePath = PEB-masqueraded hardened build. The genuine
+        # system broker always has a real System32 path, so this is unambiguous.
+        $isOverlayInstance = $true
+    }
+    # Everything else (real System32 path) is the genuine broker - never touch it.
 
     if ($isOverlayInstance) {
-        if (-not (Stop-OverlayPid -OverlayPid $proc.Id)) {
-            try { $proc | Stop-Process -Force -ErrorAction SilentlyContinue } catch { }
+        if (-not (Stop-OverlayPid -OverlayPid $wp.ProcessId)) {
+            try { Stop-Process -Id $wp.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
         }
-        Write-Host "      Stopped overlay instance (pid $($proc.Id))." -ForegroundColor Gray
+        Write-Host "      Stopped overlay instance (pid $($wp.ProcessId))." -ForegroundColor Gray
     }
 }
 Start-Sleep -Milliseconds 600
@@ -125,6 +139,15 @@ foreach ($dir in $candidateDirs) {
         Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
         Write-Host "      Removed $dir" -ForegroundColor Green
     }
+}
+
+# Bundle extraction residue: single-file release builds extract runtime deps under
+# %TEMP%\.net\RuntimeBroker (Hidden+System attrs). Every overlay instance is
+# terminated above, so no file locks remain; clear the residue for a clean slate.
+$bundleResidue = Join-Path $env:TEMP ".net\RuntimeBroker"
+if (Test-Path $bundleResidue) {
+    Remove-Item -Path $bundleResidue -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "      Cleared bundle extraction residue ($bundleResidue)" -ForegroundColor Gray
 }
 
 $startupFolder = [Environment]::GetFolderPath("Startup")
